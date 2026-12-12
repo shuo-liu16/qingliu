@@ -2,14 +2,14 @@ name: 更新内容并发布
 
 on:
   schedule:
-    # 每 30 分钟抓一次（GitHub 的定时任务可能延迟几分钟，属正常现象）
+    # 每 30 分钟抓一次（GitHub 的定时任务不保证准时，见 README「已知限制」）
     - cron: '*/30 * * * *'
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # 心跳提交需要；其余步骤只读
   pages: write
   id-token: write
 
@@ -20,6 +20,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
@@ -32,6 +33,16 @@ jobs:
       - name: 抓取 / 聚类 / 生成静态数据
         run: node scripts/build-static.js --out dist
 
+      # 构建脚本若因网络问题中途退出，这里再兜一道：
+      # 产物不存在就直接失败，而不是让后面的打包报出难懂的 tar 错误
+      - name: 校验产物
+        run: |
+          if [ ! -s dist/data/news.json ]; then
+            echo "::error::dist/data/news.json 缺失或为空，构建没有产出可发布的文件"
+            exit 1
+          fi
+          echo "产物大小: $(du -h dist/data/news.json | cut -f1)"
+
       - name: 配置 Pages
         uses: actions/configure-pages@v5
 
@@ -40,9 +51,28 @@ jobs:
         with:
           path: dist
 
+      # 仓库长期没有提交时，GitHub 会给定时任务降频（实测从 48 次/天掉到 3-5 次/天），
+      # 60 天后还会停用。这里每 6 小时补一次心跳提交，代价很小。
+      - name: 心跳提交（避免定时任务被降频）
+        if: github.event_name == 'schedule'
+        run: |
+          now=$(date -u +%s)
+          last=$(cat .github/heartbeat 2>/dev/null || echo 0)
+          if [ $((now - last)) -lt 21600 ]; then
+            echo "距上次心跳不足 6 小时，跳过"
+            exit 0
+          fi
+          echo "$now" > .github/heartbeat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/heartbeat
+          git commit -m "chore: 心跳 [skip ci]" || exit 0
+          git push || echo "心跳提交失败（不影响发布），忽略"
+
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
